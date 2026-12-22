@@ -116,6 +116,8 @@ class Request extends \Workerman\Protocols\Http\Request
     // 当前请求绑定的x-userinfo
     public $xuserinfo = "";
 
+    private bool $pendingCloneCleanup = false;
+
 
     /**
      * 构造函数
@@ -132,6 +134,35 @@ class Request extends \Workerman\Protocols\Http\Request
         if (is_null($this->filter)) {
             $this->filter = C('DEFAULT_FILTER');
         }
+    }
+
+    public function __clone(): void
+    {
+        $this->pendingCloneCleanup = true;
+    }
+
+    /**
+     * Workerman 调用 onMessage 后克隆请求，再对缓存副本调用 destroy()。
+     * 保留协议报文和分块尾标供下次解析；原请求仍负责释放自己的上传文件。
+     */
+    public function destroy(): void
+    {
+        parent::destroy();
+        if (!$this->pendingCloneCleanup) {
+            return;
+        }
+        $this->pendingCloneCleanup = false;
+
+        $this->data = [];
+        $this->get = $this->post = $this->param = [];
+        $this->put = $this->content = $this->input = null;
+        $this->method = $this->domain = $this->url = $this->baseUrl = $this->path = null;
+        $this->filter = C('DEFAULT_FILTER');
+
+        $this->route = $this->routeInfo = $this->dispatch = [];
+        $this->name = $this->app = $this->module = $this->controller = $this->action = null;
+        $this->batchNumber = $this->moduleCode = $this->userUUID = $this->xuserinfo = '';
+        $this->projectId = $this->tenantId = $this->userId = $this->unionUserId = 0;
     }
 
     /**
