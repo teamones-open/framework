@@ -32,6 +32,18 @@ class FileLogConcurrencyTest
         return $content;
     }
 
+    private static function openLogs(string $root): array
+    {
+        $logs = [];
+        foreach (get_resources('stream') as $stream) {
+            $uri = stream_get_meta_data($stream)['uri'] ?? '';
+            if (str_starts_with($uri, $root . '/logs/')) {
+                $logs[$uri] = get_resource_id($stream);
+            }
+        }
+        return $logs;
+    }
+
     public static function run(): void
     {
         TestRunner::group('File logger rotation and concurrency');
@@ -44,6 +56,81 @@ class FileLogConcurrencyTest
                 self::remove($root);
             }
         });
+        if (PHP_OS_FAMILY === 'Linux' && PHP_SAPI === 'cli'
+            && function_exists('posix_getuid') && function_exists('posix_geteuid')
+            && function_exists('posix_getgid') && function_exists('posix_getegid')
+            && posix_getuid() === posix_geteuid() && posix_getgid() === posix_getegid()) {
+            TestRunner::test('reuse one flushed append stream and release it on destination change', function () {
+                $root = self::root();
+                try {
+                    $logger = new File(['log_time_format' => 'Y']);
+                    for ($i = 0; $i < 32; ++$i) {
+                        $path = $root . '/logs/' . $i . '.log';
+                        $logger->write('alpha', $path);
+                        $first = self::openLogs($root);
+                        TestRunner::assertSame([$path], array_keys($first));
+                        $logger->write('beta', $path);
+                        TestRunner::assertSame($first, self::openLogs($root));
+                        $prefix = '[' . date('Y') . "] \r\n";
+                        TestRunner::assertSame($prefix . "alpha\r\n" . $prefix . "beta\r\n", file_get_contents($path));
+                    }
+                    unset($logger);
+                    TestRunner::assertSame([], self::openLogs($root));
+                } finally {
+                    self::remove($root);
+                }
+            });
+            TestRunner::test('external replacement, truncation and deletion follow the current file', function () {
+                $root = self::root();
+                try {
+                    $logger = new File();
+                    $path = $root . '/logs/current.log';
+                    $logger->write('old', $path);
+                    $before = file_get_contents($path);
+                    rename($path, $path . '.old');
+                    file_put_contents($path, str_repeat('x', strlen($before)));
+                    $logger->write('new', $path);
+                    TestRunner::assertSame($before, file_get_contents($path . '.old'));
+                    TestRunner::assertSame(true, str_ends_with(file_get_contents($path), "new\r\n"));
+                    file_put_contents($path, '');
+                    $logger->write('truncated', $path);
+                    TestRunner::assertSame('[', file_get_contents($path)[0]);
+                    unlink($path);
+                    $logger->write('recreated', $path);
+                    TestRunner::assertSame(true, str_ends_with(file_get_contents($path), "recreated\r\n"));
+                } finally {
+                    self::remove($root);
+                }
+            });
+            TestRunner::test('forked writer reopens an inherited log stream', function () {
+                $root = self::root();
+                try {
+                    $logger = new File();
+                    $path = $root . '/logs/current.log';
+                    $logger->write('parent', $path);
+                    $before = self::openLogs($root);
+                    $pid = pcntl_fork();
+                    if ($pid === -1) {
+                        throw new \RuntimeException('fork failed');
+                    }
+                    if ($pid === 0) {
+                        try {
+                            $logger->write('child', $path);
+                            exit(self::openLogs($root) !== $before ? 0 : 1);
+                        } catch (\Throwable $e) {
+                            exit(2);
+                        }
+                    }
+                    pcntl_waitpid($pid, $status);
+                    TestRunner::assertSame(true, pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0);
+                    $logger->write('again', $path);
+                    TestRunner::assertSame($before, self::openLogs($root));
+                    TestRunner::assertSame(1, substr_count(file_get_contents($path), "child\r\n"));
+                } finally {
+                    self::remove($root);
+                }
+            });
+        }
         TestRunner::test('repeated rotations in one second retain every record', function () {
             $root = self::root();
             try {

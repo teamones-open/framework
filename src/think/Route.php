@@ -65,6 +65,12 @@ class Route
     // 当前路由执行过程中的参数
     private static $option = [];
 
+    /** Keep the whole matching stack, but only for the current HTTP request. */
+    public static function beginDispatch(): void
+    {
+        self::$option = [];
+    }
+
     /**
      * 注册变量规则
      * @access public

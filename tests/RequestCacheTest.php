@@ -83,6 +83,19 @@ final class RequestCacheTest
             }
         });
 
+        TestRunner::test('failed upload releases its file and can be parsed again', static function () {
+            $body = "--probe\r\nContent-Disposition: form-data; name=\"file\"; filename=\"probe.txt\"\r\n"
+                . "Content-Type: text/plain\r\n\r\nhello\r\n--probe--\r\n";
+            $request = new Request(self::packet('POST', 'multipart/form-data; boundary=probe', $body));
+            $path = $request->file('file')->getPathname();
+            $request->resetAfterFailure();
+            TestRunner::assertFalse(is_file($path));
+            $next = $request->file('file')->getPathname();
+            TestRunner::assertSame('hello', file_get_contents($next));
+            unset($request);
+            TestRunner::assertFalse(is_file($next));
+        });
+
         TestRunner::test('multipart copies reparse without deleting the active upload', static function () {
             $body = "--probe\r\nContent-Disposition: form-data; name=\"file\"; filename=\"probe.txt\"\r\n"
                 . "Content-Type: text/plain\r\n\r\nhello\r\n--probe--\r\n";

@@ -482,6 +482,20 @@ class App
      */
     public function onMessage(TcpConnection $connection, $request)
     {
+        // A fragmented cache hit may leave the same object in Workerman if the
+        // callback throws before the transport can clone and destroy its copy.
+        try {
+            return $this->handleHttpMessage($connection, $request);
+        } catch (\Throwable $error) {
+            if ($request instanceof Request) {
+                $request->resetAfterFailure();
+            }
+            throw $error;
+        }
+    }
+
+    private function handleHttpMessage(TcpConnection $connection, $request)
+    {
         static $request_count = 0;
 
         if (++$request_count > static::$_maxRequestCount) {
@@ -489,6 +503,7 @@ class App
         }
 
         // 应用初始化标签
+        Route::beginDispatch();
         Hook::listen('app_init');
 
         // 赋值
@@ -513,28 +528,10 @@ class App
             // 应用开始标签
             Hook::listen('app_begin');
 
-            // 进行 URL 路由检测
-            if (isset(static::$_callbacks[$key]) && !empty(static::$_callbacks[$key])) {
-                // 直接读取缓存对象
-                list($callback, $request->app, $request->controller, $request->action) = static::$_callbacks[$key];
-
-                // 执行路由方法
-                $data = $callback($request);
-            } else {
-                // 检测路由
-                $dispatch = self::routeCheck($request, $config);
-
-                // 保存路由解析参数
-                $request->dispatch($dispatch);
-
-                // 执行路由方法
-                $data = static::exec($key, $request, $dispatch, $config);
-            }
-
-            // 缓存条目超过上限时回收最旧的一半，避免全清导致的整批重建
-            if (\count(static::$_callbacks) > static::$_callbacksLimit) {
-                static::evictCallbacks();
-            }
+            // 路径相同也可能命中不同的条件、参数和中间件。只复用处理回调。
+            $dispatch = self::routeCheck($request, $config);
+            $request->dispatch($dispatch);
+            $data = static::exec($key, $request, $dispatch, $config);
 
         } catch (HttpResponseException $exception) {
             $data = $exception->getResponse();
@@ -683,6 +680,13 @@ class App
     protected static function exec($key, Request $request, $dispatch, $config)
     {
         list($app, $controller, $action) = self::analysisModule($dispatch, $config);
+        $pipes = $dispatch['middlewares'] ?? [];
+        $entry = static::$_callbacks[$key] ?? null;
+        if ($entry !== null && $entry[1] === $app && $entry[2] === $controller
+            && $entry[3] === $action && $entry[4] === $pipes) {
+            list($callback, $request->app, $request->controller, $request->action) = $entry;
+            return $callback($request);
+        }
 
         // 设置当前请求的控制器、操作
         $request->controller(Loader::parseName($controller, 1))->action($action);
@@ -705,7 +709,11 @@ class App
         }
 
 
-        static::$_callbacks[$key] = [$callback, $app, $controller, $action];
+        static::$_callbacks[$key] = [$callback, $app, $controller, $action, $pipes];
+        // 在执行前淘汰，避免持续抛错的控制器绕过容量上限。
+        if (\count(static::$_callbacks) > static::$_callbacksLimit) {
+            static::evictCallbacks();
+        }
         list($callback, $request->app, $request->controller, $request->action) = static::$_callbacks[$key];
         return $callback($request);
     }

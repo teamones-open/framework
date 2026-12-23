@@ -152,7 +152,23 @@ class Request extends \Workerman\Protocols\Http\Request
             return;
         }
         $this->pendingCloneCleanup = false;
+        $this->clearParsedState();
+    }
 
+    /** An escaped error can prevent Workerman from replacing the cached packet. */
+    public function resetAfterFailure(): void
+    {
+        parent::destroy();
+        // Unlike a cache clone, the failed request owns its temporary files.
+        if (!$this->pendingCloneCleanup && !empty($this->data['files'])) {
+            parent::__destruct();
+        }
+        $this->pendingCloneCleanup = false;
+        $this->clearParsedState();
+    }
+
+    private function clearParsedState(): void
+    {
         $this->data = [];
         $this->get = $this->post = $this->param = [];
         $this->put = $this->content = $this->input = null;

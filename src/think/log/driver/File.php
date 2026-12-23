@@ -13,6 +13,16 @@ namespace think\log\driver;
 
 class File
 {
+    /** At most one append stream per driver, never a map of destinations. */
+    private $stream = null;
+    private string $streamPath = '';
+    private int $streamPid = 0;
+
+    public function __clone()
+    {
+        // Do not close the original driver's stream.
+        $this->stream = null;
+    }
 
     protected $config = [
         'log_time_format' => ' c ',
@@ -57,20 +67,78 @@ class File
             }
             clearstatcache(true, $destination);
             if (is_file($destination) && floor($this->config['log_file_size']) <= filesize($destination)) {
+                $this->closeStream();
                 // Several workers can exceed the size limit within the same second.
                 $backup = $logDir . DIRECTORY_SEPARATOR . time() . '-' . bin2hex(random_bytes(6)) . '-' . basename($destination);
                 if (!rename($destination, $backup)) {
                     throw new \RuntimeException('Cannot rotate log file: ' . $destination);
                 }
             }
-            if (!error_log("[{$now}] " . "\r\n{$log}\r\n", 3, $destination)) {
-                throw new \RuntimeException('Cannot write log file: ' . $destination);
+            $record = "[{$now}] \r\n{$log}\r\n";
+            // is_writable() checks real IDs; opening the path uses effective IDs.
+            if (PHP_OS_FAMILY === 'Linux' && PHP_SAPI === 'cli' && str_starts_with($destination, '/')
+                && function_exists('posix_getuid') && function_exists('posix_geteuid')
+                && function_exists('posix_getgid') && function_exists('posix_getegid')
+                && posix_getuid() === posix_geteuid() && posix_getgid() === posix_getegid()
+                && (is_file($destination) || !file_exists($destination))) {
+                $this->append($destination, $record);
+            } else {
+                $this->closeStream();
+                if (!error_log($record, 3, $destination)) {
+                    throw new \RuntimeException('Cannot write log file: ' . $destination);
+                }
             }
+        } catch (\Throwable $error) {
+            $this->closeStream();
+            throw $error;
         } finally {
             if ($locked) {
                 flock($lock, LOCK_UN);
             }
             fclose($lock);
         }
+    }
+
+    /** Called under the directory lock. Another worker may have rotated the file. */
+    private function append(string $path, string $record): void
+    {
+        $pid = getmypid();
+        if (is_resource($this->stream)) {
+            $current = $this->streamPath === $path && $this->streamPid === $pid && is_file($path)
+                && is_writable($path) ? stat($path) : false;
+            $opened = $current ? fstat($this->stream) : false;
+            if (!$opened || !$current['ino'] || $current['ino'] !== $opened['ino']
+                || $current['dev'] !== $opened['dev']) {
+                $this->closeStream();
+            }
+        }
+        if (!is_resource($this->stream)) {
+            $this->stream = fopen($path, 'ab');
+            if (!$this->stream) {
+                throw new \RuntimeException('Cannot open log file: ' . $path);
+            }
+            $this->streamPath = $path;
+            $this->streamPid = $pid;
+        }
+        $offset = 0;
+        $length = strlen($record);
+        while ($offset < $length) {
+            $written = fwrite($this->stream, $offset ? substr($record, $offset) : $record);
+            if (!$written) {
+                throw new \RuntimeException('Cannot write log file: ' . $path);
+            }
+            $offset += $written;
+        }
+        if (!fflush($this->stream)) {
+            throw new \RuntimeException('Cannot flush log file: ' . $path);
+        }
+    }
+
+    private function closeStream(): void
+    {
+        if (is_resource($this->stream)) {
+            fclose($this->stream);
+        }
+        $this->stream = null;
     }
 }
